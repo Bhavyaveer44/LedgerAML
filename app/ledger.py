@@ -1,4 +1,5 @@
 """All money rules live here: no HTTP, just business logic + SQL."""
+from datetime import datetime
 from uuid import UUID
 
 from psycopg import errors
@@ -33,19 +34,19 @@ class IdempotencyConflict(LedgerError):
     status_code, code = 409, "idempotency_conflict"
 
 
-def create_account(owner_name: str, currency: str = "INR") -> dict:
+def create_account(owner_name: str, currency: str = "INR", segment: str = "personal") -> dict:
     with pool.connection() as conn:
         return conn.execute(
-            """INSERT INTO accounts (owner_name, currency) VALUES (%s, %s)
-               RETURNING id, owner_name, currency, balance_minor, created_at""",
-            (owner_name, currency),
+            """INSERT INTO accounts (owner_name, currency, segment) VALUES (%s, %s, %s)
+               RETURNING id, owner_name, currency, segment, balance_minor, created_at""",
+            (owner_name, currency, segment),
         ).fetchone()
 
 
 def get_account(account_id: UUID) -> dict:
     with pool.connection() as conn:
         row = conn.execute(
-            """SELECT id, owner_name, currency, balance_minor, created_at
+            """SELECT id, owner_name, currency, segment, balance_minor, created_at
                FROM accounts WHERE id = %s""",
             (account_id,),
         ).fetchone()
@@ -54,7 +55,10 @@ def get_account(account_id: UUID) -> dict:
     return row
 
 
-def transfer(idempotency_key: str, from_id: UUID, to_id: UUID, amount: int) -> dict:
+def transfer(
+    idempotency_key: str, from_id: UUID, to_id: UUID, amount: int, *, at: datetime | None = None
+) -> dict:
+    """`at` lets the simulator inject a clock; the HTTP API never passes it (DB now() is used)."""
     if amount <= 0:
         raise InvalidTransfer("amount must be positive")
     if from_id == to_id:
@@ -80,11 +84,11 @@ def transfer(idempotency_key: str, from_id: UUID, to_id: UUID, amount: int) -> d
 
         # 2. Claim the idempotency key. If it already exists, DO NOTHING.
         created = conn.execute(
-            """INSERT INTO transfers (idempotency_key, from_account, to_account, amount_minor)
-               VALUES (%s, %s, %s, %s)
+            """INSERT INTO transfers (idempotency_key, from_account, to_account, amount_minor, created_at)
+               VALUES (%s, %s, %s, %s, COALESCE(%s::timestamptz, now()))
                ON CONFLICT (idempotency_key) DO NOTHING
                RETURNING id, from_account, to_account, amount_minor, created_at""",
-            (idempotency_key, from_id, to_id, amount),
+            (idempotency_key, from_id, to_id, amount, at),
         ).fetchone()
 
         if created is None:  # same key seen before -> replay, never move money twice
@@ -116,16 +120,25 @@ def transfer(idempotency_key: str, from_id: UUID, to_id: UUID, amount: int) -> d
         except errors.CheckViolation as e:
             raise InsufficientFunds("insufficient funds") from e
         conn.execute(
-            """INSERT INTO ledger_entries (transfer_id, account_id, amount_minor)
-               VALUES (%s, %s, %s), (%s, %s, %s)""",
-            (created["id"], from_id, -amount, created["id"], to_id, amount),
+            """INSERT INTO ledger_entries (transfer_id, account_id, amount_minor, created_at)
+               VALUES (%s, %s, %s, COALESCE(%s::timestamptz, now())),
+                      (%s, %s, %s, COALESCE(%s::timestamptz, now()))""",
+            (created["id"], from_id, -amount, at, created["id"], to_id, amount, at),
+        )
+        # 5. Outbox: tell the rest of the system "a transfer happened" in the SAME
+        #    transaction. The event exists if and only if the money moved.
+        conn.execute(
+            "INSERT INTO outbox_events (event_type, aggregate_id) VALUES ('transfer.created', %s)",
+            (created["id"],),
         )
         return {**created, "replayed": False}
 
 
-def deposit(idempotency_key: str, account_id: UUID, amount: int) -> dict:
+def deposit(
+    idempotency_key: str, account_id: UUID, amount: int, *, at: datetime | None = None
+) -> dict:
     """A deposit is just a transfer out of the treasury account."""
-    return transfer(idempotency_key, TREASURY_ID, account_id, amount)
+    return transfer(idempotency_key, TREASURY_ID, account_id, amount, at=at)
 
 
 def check_invariants() -> dict:
@@ -133,7 +146,7 @@ def check_invariants() -> dict:
     with pool.connection() as conn:
         row = conn.execute(
             """SELECT
-                 (SELECT COALESCE(SUM(amount_minor), 0) FROM ledger_entries) AS entries_sum,
+                 (SELECT COALESCE(SUM(amount_minor), 0)::bigint FROM ledger_entries) AS entries_sum,
                  (SELECT COUNT(*) FROM accounts a
                    WHERE a.balance_minor <> COALESCE(
                      (SELECT SUM(e.amount_minor) FROM ledger_entries e

@@ -9,7 +9,9 @@ services:
       - "5433:5432"
     volumes:
       # runs once, on first start of an empty volume
-      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./schema_phase2.sql:/docker-entrypoint-initdb.d/02-schema-phase2.sql:ro
+      - ./schema_phase4.sql:/docker-entrypoint-initdb.d/03-schema-phase4.sql:ro
       - pgdata:/var/lib/postgresql/data
 volumes:
   pgdata:

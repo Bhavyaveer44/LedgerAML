@@ -1,12 +1,12 @@
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import FastAPI, Header, Response
+from fastapi import FastAPI, Header, Query, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import ledger
+from . import aml, ledger
 from .db import pool
 
 
@@ -33,6 +33,7 @@ IdemKey = Annotated[str, Header(min_length=8, max_length=128)]  # "Idempotency-K
 class AccountIn(BaseModel):
     owner_name: str = Field(min_length=1, max_length=100)
     currency: str = Field(default="INR", pattern=r"^[A-Z]{3}$")
+    segment: Literal["personal", "business"] = "personal"
 
 
 class TransferIn(BaseModel):
@@ -54,7 +55,7 @@ def root():
 # DB calls never freeze the server's event loop.
 @app.post("/accounts", status_code=201)
 def create_account(body: AccountIn):
-    return ledger.create_account(body.owner_name, body.currency)
+    return ledger.create_account(body.owner_name, body.currency, body.segment)
 
 
 @app.get("/accounts/{account_id}")
@@ -81,3 +82,31 @@ def create_transfer(body: TransferIn, response: Response, idempotency_key: IdemK
 @app.get("/health/invariants")
 def invariants():
     return ledger.check_invariants()
+
+
+# ---- AML (Phase 2) ----------------------------------------------------------
+class ReviewIn(BaseModel):
+    disposition: Literal["cleared", "escalated"]
+    note: str = Field(min_length=3, max_length=500)
+
+
+@app.post("/aml/run-once")
+def run_aml_once(limit: int = 100):
+    """Dev helper: process pending events now. In real use, run `python -m app.worker`."""
+    return {"processed": aml.process_batch(limit)}
+
+
+@app.get("/alerts")
+def list_alerts(status: Literal["open", "cleared", "escalated"] | None = None,
+                account_id: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
+    return aml.list_alerts(status, account_id, limit)
+
+
+@app.get("/alerts/{alert_id}")
+def get_alert(alert_id: int):
+    return aml.get_alert(alert_id)
+
+
+@app.post("/alerts/{alert_id}/review")
+def review_alert(alert_id: int, body: ReviewIn):
+    return aml.review_alert(alert_id, body.disposition, body.note)
